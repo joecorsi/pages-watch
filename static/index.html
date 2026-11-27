@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f6f5f0">
+  <title>Pages Watch</title>
+  <style>
+    :root { color-scheme: light; font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #191b18; background: #f6f5f0; }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 32px; background: radial-gradient(circle at 50% 30%, #fff 0, #f6f5f0 60%); }
+    .shell { width: min(100%, 380px); }
+    .brand { display: flex; align-items: center; gap: 9px; margin: 0 0 13px 3px; color: #555a51; font-size: 12px; font-weight: 700; letter-spacing: .11em; text-transform: uppercase; }
+    .brand-mark { width: 19px; height: 19px; display: grid; place-items: center; border-radius: 6px; background: #20241f; color: white; font-size: 11px; letter-spacing: 0; }
+    .card { width: 100%; min-height: 272px; padding: 22px; border: 1px solid #e6e5dd; border-radius: 19px; background: rgba(255,255,252,.92); box-shadow: 0 14px 44px #26291e0d, 0 2px 8px #26291e08; }
+    .top { display: flex; align-items: center; justify-content: space-between; margin-bottom: 22px; }
+    .eyebrow { margin: 0; color: #777a72; font-size: 10px; font-weight: 750; letter-spacing: .12em; text-transform: uppercase; }
+    .live { display: flex; align-items: center; gap: 6px; color: #71766e; font-size: 10px; }
+    .dot { width: 7px; height: 7px; border-radius: 50%; background: #a8ada4; }
+    .dot.on { background: #39a56a; box-shadow: 0 0 0 3px #39a56a1c; }
+    h1 { margin: 0 0 5px; font-size: 23px; font-weight: 680; letter-spacing: -.045em; }
+    .sub { color: #757970; font-size: 12px; }
+    .status { min-height: 76px; display: flex; align-items: center; gap: 13px; margin: 22px 0 17px; padding: 14px; border: 1px solid #eeeee8; border-radius: 12px; background: #fafaf7; }
+    .status-icon { width: 35px; height: 35px; flex: 0 0 auto; display: grid; place-items: center; border-radius: 11px; background: #eeefe9; color: #73776e; }
+    .status-icon svg { width: 18px; height: 18px; }
+    .status-text { min-width: 0; }
+    .status-title { margin: 0 0 3px; font-size: 14px; font-weight: 680; }
+    .status-detail { overflow: hidden; color: #777a72; font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
+    .status.good { border-color: #dfefe3; background: #f7fcf8; }
+    .status.good .status-icon { background: #e4f4e8; color: #27874e; }
+    .status.bad { border-color: #f4dfdc; background: #fff9f8; }
+    .status.bad .status-icon { background: #fae8e5; color: #ba5145; }
+    .controls { display: flex; gap: 8px; }
+    select, button { height: 38px; border-radius: 9px; font: inherit; font-size: 12px; }
+    select { min-width: 0; flex: 1; padding: 0 10px; border: 1px solid #e5e5dd; color: #252822; background: white; }
+    button { padding: 0 13px; border: 0; color: white; background: #232720; cursor: pointer; font-weight: 650; }
+    button:hover { background: #3c4339; }
+    button:disabled { opacity: .5; cursor: wait; }
+    .btn-light { border: 1px solid #e5e5dd; color: #565b52; background: white; }
+    .btn-light:hover { background: #f7f7f2; }
+    .footer { display: flex; justify-content: space-between; align-items: center; margin-top: 13px; color: #92958d; font-size: 10px; }
+    .footer a { color: #6a7065; text-decoration: none; }
+    .footer a:hover { text-decoration: underline; }
+    .message { padding-top: 16px; color: #777a72; font-size: 12px; line-height: 1.5; }
+    .login-row { display: flex; align-items: center; justify-content: space-between; gap: 14px; margin-top: 19px; }
+    .login-copy { max-width: 180px; color: #7c8077; font-size: 11px; line-height: 1.45; }
+    .login-copy b { color: #41463e; font-weight: 650; }
+    .verify { margin-top: 18px; padding: 13px; border-radius: 11px; background: #f6f6f1; text-align: center; }
+    .code { margin: 7px 0 3px; color: #22261f; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 22px; font-weight: 750; letter-spacing: .12em; }
+    .verify a { color: #525a4d; font-size: 11px; }
+    .error { color: #ad4d43; }
+    .hidden { display: none !important; }
+    .repo-line { overflow: hidden; max-width: 260px; text-overflow: ellipsis; white-space: nowrap; }
+    .spin { animation: spin 1s linear infinite; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    @media (max-width: 420px) { body { padding: 18px; } }
+  </style>
+</head>
+<body>
+  <main class="shell">
+    <div class="brand"><span class="brand-mark">↗</span> Pages Watch</div>
+    <section class="card">
+      <div class="top"><p class="eyebrow">GitHub Pages</p><div class="live"><span class="dot" id="liveDot"></span><span id="liveLabel">Disconnected</span></div></div>
+      <div id="signedOut">
+        <h1>Deployment status.</h1>
+        <div class="sub">A quiet little window into your site.</div>
+        <div class="status"><div class="status-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 12h16M12 4v16"/></svg></div><div class="status-text"><p class="status-title">Connect GitHub</p><div class="status-detail">Choose a repo to keep an eye on.</div></div></div>
+        <div class="login-row"><div class="login-copy">Sign in securely with GitHub to select one of your repositories.</div><button id="login">Connect GitHub</button></div>
+      </div>
+      <div id="waiting" class="hidden">
+        <h1>One quick step.</h1>
+        <div class="sub">Enter this code on GitHub to connect.</div>
+        <div class="verify"><div class="eyebrow">Your one-time code</div><div class="code" id="userCode">———</div><a id="verifyLink" target="_blank" rel="noreferrer">Open github.com/login/device ↗</a></div>
+        <div class="message">This code expires in 15 minutes. This window will update when GitHub confirms.</div>
+      </div>
+      <div id="signedIn" class="hidden">
+        <h1 class="repo-line" id="repoTitle">Pick a repository</h1>
+        <div class="sub" id="repoSub">Signed in with GitHub</div>
+        <div id="statusBox" class="status"><div class="status-icon" id="statusIcon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3v4m0 10v4M3 12h4m10 0h4M6 6l2.8 2.8m6.4 6.4L18 18m0-12-2.8 2.8m-6.4 6.4L6 18"/></svg></div><div class="status-text"><p class="status-title" id="statusTitle">Select your repo</p><div class="status-detail" id="statusDetail">Pages state will appear here.</div></div></div>
+        <div class="controls"><select id="repos" aria-label="Choose a repository"><option>Loading repositories…</option></select><button class="btn-light" id="refresh" title="Refresh status">↻</button></div>
+        <div class="footer"><span id="lastUpdated">Auto-refreshes every minute</span><a href="#" id="logout">Sign out</a></div>
+      </div>
+    </section>
+  </main>
+  <script>
+    const $ = (id) => document.getElementById(id);
+    let pollTimer, refreshTimer, currentLogin = '';
+    function show(which) { ['signedOut','waiting','signedIn'].forEach(x => $(x).classList.toggle('hidden', x !== which)); }
+    function error(message) { $('statusTitle').textContent = 'Could not load status'; $('statusDetail').textContent = message; $('statusDetail').classList.add('error'); $('statusBox').className = 'status bad'; }
+    async function request(url, options) { const r = await fetch(url, options); const data = r.status === 204 ? {} : await r.json(); if (!r.ok) throw new Error(data.error || 'Request failed'); return data; }
+    async function checkAuth() {
+      try { const a = await request('/api/auth'); if (a.authenticated) { currentLogin = a.login || ''; $('liveDot').classList.add('on'); $('liveLabel').textContent = currentLogin ? `@${currentLogin}` : 'Connected'; show('signedIn'); await loadRepos(); } else { $('liveDot').classList.remove('on'); $('liveLabel').textContent = 'Disconnected'; show('signedOut'); } }
+      catch { show('signedOut'); }
+    }
+    async function beginLogin() {
+      $('login').disabled = true; $('login').textContent = 'Starting…';
+      try {
+        const d = await request('/api/login', {method:'POST'}); $('userCode').textContent = d.user_code; $('verifyLink').href = d.verification_uri; show('waiting');
+        clearTimeout(pollTimer);
+        const poll = async () => {
+          try { const a = await request('/api/login/poll', {method:'POST'}); if (a.authenticated) { await checkAuth(); return; } pollTimer = setTimeout(poll, d.interval * 1000); }
+          catch (e) { show('signedOut'); alert(e.message); $('login').disabled = false; $('login').textContent = 'Connect GitHub'; }
+        };
+        pollTimer = setTimeout(poll, d.interval * 1000);
+      } catch (e) { alert(e.message); }
+      $('login').disabled = false; $('login').textContent = 'Connect GitHub';
+    }
+    async function loadRepos() {
+      const select = $('repos'); select.innerHTML = '<option>Loading repositories…</option>';
+      try {
+        const repos = await request('/api/repos'); select.innerHTML = '';
+        if (!repos.length) { select.innerHTML = '<option value="">No repositories found</option>'; return; }
+        const pages = repos.filter(r => r.has_pages);
+        const list = pages.length ? pages : repos;
+        list.forEach(r => { const o = document.createElement('option'); o.value = r.full_name; o.textContent = r.full_name + (r.private ? ' · private' : ''); select.append(o); });
+        select.title = pages.length ? `${pages.length} repos with Pages` : 'No repos currently report Pages enabled; showing all repositories';
+        select.onchange = loadStatus; await loadStatus();
+      } catch(e) { select.innerHTML = '<option>Could not load repositories</option>'; error(e.message); }
+    }
+    async function loadStatus() {
+      const full = $('repos').value; if (!full) return;
+      const [owner, repo] = full.split('/'); $('repoTitle').textContent = repo; $('repoSub').textContent = `${owner} / ${repo}`;
+      $('statusTitle').textContent = 'Checking Pages…'; $('statusDetail').textContent = 'Fetching the latest build from GitHub'; $('statusBox').className = 'status'; $('statusDetail').classList.remove('error');
+      try {
+        const s = await request(`/api/pages/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`);
+        if (!s.enabled) { $('statusTitle').textContent = 'Pages is not enabled'; $('statusDetail').textContent = 'This repository has no GitHub Pages site.'; $('statusBox').className = 'status'; $('lastUpdated').textContent = 'Choose another repository'; return; }
+        const status = (s.status || 'unknown').toLowerCase();
+        const names = {built:'Deployed', succeed:'Deployed', queued:'Build queued', building:'Building site', errored:'Build failed', failure:'Deployment failed', unknown:'Status unavailable'};
+        $('statusTitle').textContent = names[status] || (status[0].toUpperCase() + status.slice(1));
+        $('statusDetail').textContent = s.error || (s.commit ? `Commit ${s.commit.slice(0,7)}` : 'Latest Pages build');
+        $('statusBox').className = 'status ' + (['built','succeed'].includes(status) ? 'good' : (['errored','failure'].includes(status) ? 'bad' : ''));
+        $('lastUpdated').textContent = s.updated_at ? `Build updated ${new Date(s.updated_at).toLocaleString()}` : 'Status checked just now';
+        if (s.url) { $('statusDetail').title = s.url; $('statusTitle').title = s.url; }
+      } catch(e) { error(e.message); }
+    }
+    $('login').onclick = beginLogin;
+    $('refresh').onclick = loadStatus;
+    $('logout').onclick = async (e) => { e.preventDefault(); clearInterval(refreshTimer); await request('/api/logout', {method:'POST'}); show('signedOut'); $('liveDot').classList.remove('on'); $('liveLabel').textContent = 'Disconnected'; };
+    checkAuth(); refreshTimer = setInterval(() => { if (!$('signedIn').classList.contains('hidden')) loadStatus(); }, 60000);
+  </script>
+</body>
+</html>
