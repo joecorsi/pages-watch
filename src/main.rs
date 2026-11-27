@@ -1,46 +1,40 @@
-use std::{env, sync::Arc, time::Duration};
-
-use axum::{
-    Json, Router,
-    extract::{Path, State},
-    http::StatusCode,
-    response::Html,
-    routing::{get, post},
+use std::{
+    sync::mpsc::{self, Receiver, Sender},
+    thread,
+    time::{Duration, Instant},
 };
-use chrono::{DateTime, Utc};
-use reqwest::{Client, header};
+
+use eframe::egui::{self, Color32, RichText, Vec2};
+use reqwest::blocking::{Client, RequestBuilder};
 use serde::{Deserialize, Serialize};
-use tokio::{net::TcpListener, sync::Mutex};
 
 const API: &str = "https://api.github.com";
-const GITHUB_OAUTH: &str = "https://github.com/login";
+const DEVICE_CODE_URL: &str = "https://github.com/login/device/code";
+const TOKEN_URL: &str = "https://github.com/login/oauth/access_token";
 
-#[derive(Clone)]
-struct AppState {
-    client: Client,
-    client_id: String,
-    session: Arc<Mutex<Session>>,
+#[derive(Default, Deserialize, Serialize)]
+struct User {
+    login: String,
 }
 
-#[derive(Default)]
-struct Session {
-    token: Option<String>,
-    device: Option<DeviceSession>,
-}
-
-struct DeviceSession {
-    device_code: String,
-    interval: u64,
-    expires_at: DateTime<Utc>,
+#[derive(Clone, Default, Deserialize, Serialize)]
+struct Repo {
+    full_name: String,
+    name: String,
+    private: bool,
+    html_url: String,
+    description: Option<String>,
+    #[serde(default)]
+    has_pages: bool,
 }
 
 #[derive(Deserialize)]
-struct DeviceCodeResponse {
+struct DeviceCode {
     device_code: String,
     user_code: String,
     verification_uri: String,
     interval: Option<u64>,
-    expires_in: i64,
+    expires_in: u64,
 }
 
 #[derive(Deserialize)]
@@ -50,45 +44,16 @@ struct TokenResponse {
     error_description: Option<String>,
 }
 
-#[derive(Serialize)]
-struct DeviceStart {
-    user_code: String,
-    verification_uri: String,
-    interval: u64,
-    expires_in: i64,
-}
-
-#[derive(Serialize)]
-struct AuthState {
-    authenticated: bool,
-    login: Option<String>,
-}
-
-#[derive(Deserialize, Serialize)]
-struct User {
-    login: String,
-}
-
-#[derive(Deserialize, Serialize)]
-struct Repo {
-    full_name: String,
-    name: String,
-    private: bool,
-    html_url: String,
-    description: Option<String>,
-    #[serde(default)]
-    has_pages: bool,
-    updated_at: Option<String>,
+#[derive(Deserialize)]
+struct PagesSite {
+    html_url: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct PagesBuild {
     status: String,
-    #[serde(default)]
     commit: Option<String>,
-    #[serde(default)]
     updated_at: Option<String>,
-    #[serde(default)]
     error: Option<BuildError>,
 }
 
@@ -97,352 +62,629 @@ struct BuildError {
     message: Option<String>,
 }
 
-#[derive(Serialize)]
 struct PagesStatus {
-    enabled: bool,
-    status: Option<String>,
+    status: String,
     commit: Option<String>,
     updated_at: Option<String>,
     url: Option<String>,
     error: Option<String>,
 }
 
-#[derive(Serialize)]
-struct ApiError {
-    error: String,
+enum Message {
+    LoginStarted {
+        code: String,
+        url: String,
+        expires: u64,
+    },
+    LoginFinished(Result<(String, String), String>),
+    ReposLoaded(Result<Vec<Repo>, String>),
+    StatusLoaded(Result<PagesStatus, String>),
 }
 
-fn err(status: StatusCode, message: impl Into<String>) -> (StatusCode, Json<ApiError>) {
-    (
-        status,
-        Json(ApiError {
-            error: message.into(),
-        }),
-    )
+struct PagesWatch {
+    client_id: String,
+    token: Option<String>,
+    login: Option<String>,
+    user_code: Option<String>,
+    verify_url: String,
+    repos: Vec<Repo>,
+    selected: Option<String>,
+    status: Option<PagesStatus>,
+    note: String,
+    error: Option<String>,
+    busy: bool,
+    last_refresh: Option<Instant>,
+    rx: Receiver<Message>,
+    tx: Sender<Message>,
 }
 
-async fn token(state: &AppState) -> Result<String, (StatusCode, Json<ApiError>)> {
-    state
-        .session
-        .lock()
-        .await
-        .token
-        .clone()
-        .ok_or_else(|| err(StatusCode::UNAUTHORIZED, "Sign in with GitHub first."))
-}
-
-fn gh(state: &AppState, token: &str, url: impl AsRef<str>) -> reqwest::RequestBuilder {
-    state
-        .client
-        .get(url.as_ref())
-        .bearer_auth(token)
-        .header(header::ACCEPT, "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28")
-}
-
-async fn index() -> Html<&'static str> {
-    Html(include_str!("../static/index.html"))
-}
-
-async fn auth_state(
-    State(state): State<AppState>,
-) -> Result<Json<AuthState>, (StatusCode, Json<ApiError>)> {
-    let access_token = state.session.lock().await.token.clone();
-    let Some(access_token) = access_token else {
-        return Ok(Json(AuthState {
-            authenticated: false,
+impl PagesWatch {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let client_id = cc
+            .storage
+            .and_then(|s| eframe::get_value::<String>(s, eframe::APP_KEY))
+            .unwrap_or_default();
+        let (tx, rx) = mpsc::channel();
+        Self {
+            client_id,
+            token: None,
             login: None,
-        }));
-    };
-    let response = gh(&state, &access_token, format!("{API}/user"))
-        .send()
-        .await
-        .map_err(|_| err(StatusCode::BAD_GATEWAY, "Could not reach GitHub."))?;
-    if !response.status().is_success() {
-        state.session.lock().await.token = None;
-        return Ok(Json(AuthState {
-            authenticated: false,
-            login: None,
-        }));
+            user_code: None,
+            verify_url: "https://github.com/login/device".into(),
+            repos: Vec::new(),
+            selected: None,
+            status: None,
+            note: "Connect your GitHub account".into(),
+            error: None,
+            busy: false,
+            last_refresh: None,
+            rx,
+            tx,
+        }
     }
-    let user: User = response.json().await.map_err(|_| {
-        err(
-            StatusCode::BAD_GATEWAY,
-            "GitHub returned an unreadable user response.",
-        )
-    })?;
-    Ok(Json(AuthState {
-        authenticated: true,
-        login: Some(user.login),
-    }))
-}
 
-async fn start_login(
-    State(state): State<AppState>,
-) -> Result<Json<DeviceStart>, (StatusCode, Json<ApiError>)> {
-    let response = state
-        .client
-        .post(format!("{GITHUB_OAUTH}/oauth/device/code"))
-        .header(header::ACCEPT, "application/json")
-        .form(&[
-            ("client_id", state.client_id.as_str()),
-            ("scope", "repo read:user"),
-        ])
-        .send()
-        .await
-        .map_err(|_| err(StatusCode::BAD_GATEWAY, "Could not start GitHub sign-in."))?;
-    if !response.status().is_success() {
-        return Err(err(
-            StatusCode::BAD_GATEWAY,
-            "GitHub rejected the device login request. Check the OAuth client ID and enable Device Flow.",
-        ));
+    fn start_login(&mut self) {
+        let client_id = self.client_id.trim().to_owned();
+        let tx = self.tx.clone();
+        self.error = None;
+        self.note = "Starting GitHub sign-in…".into();
+        self.busy = true;
+        thread::spawn(move || {
+            let result = request_device_code(&client_id);
+            match result {
+                Ok(device) => {
+                    let interval = device.interval.unwrap_or(5).max(1);
+                    let _ = tx.send(Message::LoginStarted {
+                        code: device.user_code,
+                        url: device.verification_uri.clone(),
+                        expires: device.expires_in,
+                    });
+                    let deadline = Instant::now() + Duration::from_secs(device.expires_in);
+                    let mut delay = interval;
+                    loop {
+                        if Instant::now() >= deadline {
+                            let _ = tx.send(Message::LoginFinished(Err(
+                                "Sign-in code expired. Try again.".into(),
+                            )));
+                            break;
+                        }
+                        thread::sleep(Duration::from_secs(delay));
+                        match poll_device_token(&client_id, &device.device_code) {
+                            Ok(Some(token)) => {
+                                match fetch_user(&token) {
+                                    Ok(user) => {
+                                        let _ = tx
+                                            .send(Message::LoginFinished(Ok((token, user.login))));
+                                    }
+                                    Err(error) => {
+                                        let _ = tx.send(Message::LoginFinished(Err(error)));
+                                    }
+                                }
+                                break;
+                            }
+                            Ok(None) => {}
+                            Err(error) if error == "slow_down" => delay += 5,
+                            Err(error) => {
+                                let message = match error.as_str() {
+                                    "access_denied" => "GitHub sign-in was denied.".to_owned(),
+                                    "expired_token" => {
+                                        "Sign-in code expired. Try again.".to_owned()
+                                    }
+                                    _ => error,
+                                };
+                                let _ = tx.send(Message::LoginFinished(Err(message)));
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    let _ = tx.send(Message::LoginFinished(Err(error)));
+                }
+            }
+        });
     }
-    let device: DeviceCodeResponse = response.json().await.map_err(|_| {
-        err(
-            StatusCode::BAD_GATEWAY,
-            "GitHub returned an unreadable device code.",
-        )
-    })?;
-    let interval = device.interval.unwrap_or(5);
-    state.session.lock().await.device = Some(DeviceSession {
-        device_code: device.device_code,
-        interval,
-        expires_at: Utc::now() + chrono::Duration::seconds(device.expires_in),
-    });
-    Ok(Json(DeviceStart {
-        user_code: device.user_code,
-        verification_uri: device.verification_uri,
-        interval,
-        expires_in: device.expires_in,
-    }))
-}
 
-async fn poll_login(
-    State(state): State<AppState>,
-) -> Result<Json<AuthState>, (StatusCode, Json<ApiError>)> {
-    let (device_code, interval, expires_at) = {
-        let session = state.session.lock().await;
-        let Some(device) = &session.device else {
-            return Err(err(StatusCode::BAD_REQUEST, "Start sign-in first."));
+    fn load_repos(&mut self) {
+        let Some(token) = self.token.clone() else {
+            return;
         };
-        (
-            device.device_code.clone(),
-            device.interval,
-            device.expires_at,
-        )
-    };
-    if Utc::now() > expires_at {
-        state.session.lock().await.device = None;
-        return Err(err(
-            StatusCode::GONE,
-            "The sign-in code expired. Start again.",
-        ));
+        let tx = self.tx.clone();
+        self.busy = true;
+        self.note = "Loading repositories…".into();
+        thread::spawn(move || {
+            let _ = tx.send(Message::ReposLoaded(fetch_repos(&token)));
+        });
     }
-    tokio::time::sleep(Duration::from_secs(interval)).await;
-    let response = state
-        .client
-        .post(format!("{GITHUB_OAUTH}/oauth/access_token"))
-        .header(header::ACCEPT, "application/json")
+
+    fn load_status(&mut self) {
+        let (Some(token), Some(full_name)) = (self.token.clone(), self.selected.clone()) else {
+            return;
+        };
+        let tx = self.tx.clone();
+        self.busy = true;
+        self.status = None;
+        self.note = "Checking Pages…".into();
+        thread::spawn(move || {
+            let _ = tx.send(Message::StatusLoaded(fetch_pages_status(
+                &token, &full_name,
+            )));
+        });
+    }
+
+    fn handle_messages(&mut self) {
+        while let Ok(message) = self.rx.try_recv() {
+            match message {
+                Message::LoginStarted { code, url, expires } => {
+                    self.user_code = Some(code);
+                    self.verify_url = url;
+                    self.note = format!("Code expires in {} min", (expires + 59) / 60);
+                }
+                Message::LoginFinished(Ok((token, login))) => {
+                    self.token = Some(token);
+                    self.login = Some(login);
+                    self.user_code = None;
+                    self.error = None;
+                    self.load_repos();
+                }
+                Message::LoginFinished(Err(error)) => {
+                    self.busy = false;
+                    self.user_code = None;
+                    self.error = Some(error);
+                    self.note = "Sign-in didn’t complete".into();
+                }
+                Message::ReposLoaded(Ok(repos)) => {
+                    self.busy = false;
+                    self.repos = repos;
+                    if self.repos.is_empty() {
+                        self.note = "No repositories found".into();
+                    } else {
+                        let preferred = self
+                            .repos
+                            .iter()
+                            .find(|r| r.has_pages)
+                            .or(self.repos.first());
+                        self.selected = preferred.map(|r| r.full_name.clone());
+                        self.note = "Choose a repository".into();
+                        self.load_status();
+                    }
+                }
+                Message::ReposLoaded(Err(error)) => {
+                    self.busy = false;
+                    self.error = Some(error);
+                }
+                Message::StatusLoaded(Ok(status)) => {
+                    self.busy = false;
+                    self.status = Some(status);
+                    self.last_refresh = Some(Instant::now());
+                    self.error = None;
+                }
+                Message::StatusLoaded(Err(error)) => {
+                    self.busy = false;
+                    self.error = Some(error);
+                    self.last_refresh = Some(Instant::now());
+                }
+            }
+        }
+    }
+}
+
+impl eframe::App for PagesWatch {
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, eframe::APP_KEY, &self.client_id);
+    }
+
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.handle_messages();
+        if self.token.is_some()
+            && !self.busy
+            && self.selected.is_some()
+            && self
+                .last_refresh
+                .is_some_and(|t| t.elapsed() >= Duration::from_secs(60))
+        {
+            self.load_status();
+        }
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(247, 247, 242))
+                    .inner_margin(egui::Margin::same(14)),
+            )
+            .show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new("↗  PAGES WATCH")
+                            .size(11.0)
+                            .strong()
+                            .color(Color32::from_rgb(91, 98, 87)),
+                    );
+                    ui.add_space(9.0);
+                    egui::Frame::new()
+                        .fill(Color32::WHITE)
+                        .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(231, 231, 224)))
+                        .corner_radius(14.0)
+                        .inner_margin(egui::Margin::same(15))
+                        .show(ui, |ui| self.card(ui));
+                });
+            });
+        ctx.request_repaint_after(Duration::from_millis(400));
+    }
+}
+
+impl PagesWatch {
+    fn card(&mut self, ui: &mut egui::Ui) {
+        ui.set_min_width(242.0);
+        ui.set_max_width(242.0);
+        ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("GITHUB PAGES")
+                        .size(9.0)
+                        .strong()
+                        .color(Color32::from_rgb(126, 130, 121)),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (label, color) = if self.token.is_some() {
+                        ("CONNECTED", Color32::from_rgb(45, 148, 85))
+                    } else {
+                        ("OFFLINE", Color32::from_rgb(151, 154, 146))
+                    };
+                    ui.label(RichText::new(format!("● {label}")).size(9.0).color(color));
+                });
+            });
+            ui.add_space(8.0);
+            if let Some(login) = &self.login {
+                ui.label(
+                    RichText::new(format!("@{login}"))
+                        .size(19.0)
+                        .strong()
+                        .color(Color32::from_rgb(34, 37, 32)),
+                );
+            } else if self.token.is_none() {
+                ui.label(
+                    RichText::new("Your site, at a glance.")
+                        .size(18.0)
+                        .strong()
+                        .color(Color32::from_rgb(34, 37, 32)),
+                );
+            }
+
+            if let Some(code) = self.user_code.clone() {
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("Enter this code on GitHub")
+                        .size(11.0)
+                        .color(Color32::GRAY),
+                );
+                ui.label(
+                    RichText::new(code)
+                        .size(25.0)
+                        .monospace()
+                        .strong()
+                        .color(Color32::from_rgb(34, 37, 32)),
+                );
+                if ui.link("Open github.com/login/device ↗").clicked() {
+                    let _ = open::that(&self.verify_url);
+                }
+                ui.label(
+                    RichText::new("This window will connect when approved.")
+                        .size(10.0)
+                        .color(Color32::GRAY),
+                );
+            } else if self.token.is_none() {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("One-time GitHub sign-in. Your token stays in memory.")
+                        .size(11.0)
+                        .color(Color32::from_rgb(117, 121, 112)),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Client ID").size(10.0).color(Color32::GRAY));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.client_id)
+                            .hint_text("OAuth App client ID")
+                            .desired_width(151.0),
+                    );
+                });
+                ui.add_space(8.0);
+                let can_login = !self.client_id.trim().is_empty() && !self.busy;
+                if ui
+                    .add_enabled(
+                        can_login,
+                        egui::Button::new("Connect with GitHub").min_size(Vec2::new(242.0, 32.0)),
+                    )
+                    .clicked()
+                {
+                    self.start_login();
+                }
+                if self.client_id.trim().is_empty() {
+                    ui.label(
+                        RichText::new("Set up a GitHub OAuth App with Device Flow enabled.")
+                            .size(9.0)
+                            .color(Color32::GRAY),
+                    );
+                }
+            } else {
+                ui.add_space(2.0);
+                let selected = self
+                    .selected
+                    .clone()
+                    .unwrap_or_else(|| "Choose repository".into());
+                egui::ComboBox::from_id_salt("repository_picker")
+                    .selected_text(selected)
+                    .width(242.0)
+                    .show_ui(ui, |ui| {
+                        let mut picked = None;
+                        for repo in &self.repos {
+                            let text = if repo.private {
+                                format!("{} · private", repo.full_name)
+                            } else {
+                                repo.full_name.clone()
+                            };
+                            if ui
+                                .selectable_label(
+                                    self.selected.as_deref() == Some(&repo.full_name),
+                                    text,
+                                )
+                                .clicked()
+                            {
+                                picked = Some(repo.full_name.clone());
+                            }
+                        }
+                        if let Some(repo) = picked {
+                            self.selected = Some(repo);
+                            self.status = None;
+                            self.load_status();
+                        }
+                    });
+                ui.add_space(6.0);
+                self.status_panel(ui);
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!self.busy, egui::Button::new("↻ Refresh"))
+                        .clicked()
+                    {
+                        self.load_status();
+                    }
+                    if ui
+                        .add_enabled(!self.busy, egui::Button::new("Repos"))
+                        .clicked()
+                    {
+                        self.load_repos();
+                    }
+                    if ui.button("Sign out").clicked() {
+                        self.token = None;
+                        self.login = None;
+                        self.repos.clear();
+                        self.selected = None;
+                        self.status = None;
+                        self.note = "Signed out".into();
+                    }
+                });
+            }
+            if let Some(error) = &self.error {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(error)
+                        .size(10.0)
+                        .color(Color32::from_rgb(176, 71, 62)),
+                );
+            } else if self.busy {
+                ui.add_space(3.0);
+                ui.label(RichText::new(&self.note).size(10.0).color(Color32::GRAY));
+            }
+        });
+    }
+
+    fn status_panel(&self, ui: &mut egui::Ui) {
+        let Some(status) = &self.status else {
+            ui.group(|ui| {
+                ui.set_min_width(240.0);
+                ui.label(
+                    RichText::new(if self.busy {
+                        &self.note
+                    } else {
+                        "No Pages build yet"
+                    })
+                    .size(13.0)
+                    .strong(),
+                );
+                ui.label(
+                    RichText::new("The latest deployment state will appear here.")
+                        .size(10.0)
+                        .color(Color32::GRAY),
+                );
+            });
+            return;
+        };
+        let status_lower = status.status.to_lowercase();
+        let (title, color) = match status_lower.as_str() {
+            "built" | "succeed" => ("Deployed", Color32::from_rgb(41, 139, 77)),
+            "queued" => ("Build queued", Color32::from_rgb(176, 128, 42)),
+            "building" => ("Building site", Color32::from_rgb(176, 128, 42)),
+            "errored" | "failure" => ("Build failed", Color32::from_rgb(183, 70, 59)),
+            "not_enabled" => ("Pages is off", Color32::from_rgb(116, 120, 111)),
+            _ => ("Status unavailable", Color32::from_rgb(116, 120, 111)),
+        };
+        ui.group(|ui| {
+            ui.set_min_width(240.0);
+            ui.label(
+                RichText::new(format!("● {title}"))
+                    .size(14.0)
+                    .strong()
+                    .color(color),
+            );
+            let detail = status
+                .error
+                .as_deref()
+                .or_else(|| {
+                    status
+                        .commit
+                        .as_deref()
+                        .map(|sha| if sha.len() > 7 { &sha[..7] } else { sha })
+                })
+                .unwrap_or("Latest Pages build");
+            ui.label(
+                RichText::new(detail)
+                    .size(10.0)
+                    .color(Color32::from_rgb(116, 120, 111)),
+            );
+            if let Some(updated) = &status.updated_at {
+                ui.label(
+                    RichText::new(format!("Updated {}", updated))
+                        .size(9.0)
+                        .color(Color32::GRAY),
+                );
+            }
+            if let Some(url) = &status.url {
+                if ui.link("Open site ↗").clicked() {
+                    let _ = open::that(url);
+                }
+            }
+        });
+    }
+}
+
+fn http() -> Result<Client, String> {
+    Client::builder()
+        .user_agent("pages-watch/0.1.0")
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|e| format!("Could not create GitHub connection: {e}"))
+}
+
+fn request_device_code(client_id: &str) -> Result<DeviceCode, String> {
+    http()?
+        .post(DEVICE_CODE_URL)
+        .header("Accept", "application/json")
+        .form(&[("client_id", client_id), ("scope", "repo read:user")])
+        .send()
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| format!("Could not start GitHub sign-in: {e}"))?
+        .json()
+        .map_err(|e| format!("GitHub returned an unreadable sign-in response: {e}"))
+}
+
+fn poll_device_token(client_id: &str, device_code: &str) -> Result<Option<String>, String> {
+    let response: TokenResponse = http()?
+        .post(TOKEN_URL)
+        .header("Accept", "application/json")
         .form(&[
-            ("client_id", state.client_id.as_str()),
-            ("device_code", device_code.as_str()),
+            ("client_id", client_id),
+            ("device_code", device_code),
             ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
         ])
         .send()
-        .await
-        .map_err(|_| err(StatusCode::BAD_GATEWAY, "Could not check GitHub sign-in."))?;
-    let result: TokenResponse = response.json().await.map_err(|_| {
-        err(
-            StatusCode::BAD_GATEWAY,
-            "GitHub returned an unreadable sign-in response.",
-        )
-    })?;
-    if let Some(access_token) = result.access_token {
-        let mut session = state.session.lock().await;
-        session.token = Some(access_token);
-        session.device = None;
-        return Ok(Json(AuthState {
-            authenticated: true,
-            login: None,
-        }));
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| format!("Could not check GitHub sign-in: {e}"))?
+        .json()
+        .map_err(|e| format!("GitHub returned an unreadable sign-in response: {e}"))?;
+    if let Some(token) = response.access_token {
+        return Ok(Some(token));
     }
-    match result.error.as_deref() {
-        Some("authorization_pending") => Ok(Json(AuthState {
-            authenticated: false,
-            login: None,
-        })),
-        Some("slow_down") => {
-            if let Some(device) = state.session.lock().await.device.as_mut() {
-                device.interval += 5;
-            }
-            Ok(Json(AuthState {
-                authenticated: false,
-                login: None,
-            }))
-        }
-        Some("access_denied") => Err(err(StatusCode::FORBIDDEN, "GitHub sign-in was denied.")),
-        Some("expired_token") => Err(err(
-            StatusCode::GONE,
-            "The sign-in code expired. Start again.",
-        )),
-        Some(_) => Err(err(
-            StatusCode::BAD_GATEWAY,
-            result
-                .error_description
-                .unwrap_or_else(|| "GitHub sign-in failed.".to_string()),
-        )),
-        None => Err(err(
-            StatusCode::BAD_GATEWAY,
-            "GitHub did not return a sign-in token.",
-        )),
+    match response.error.as_deref() {
+        Some("authorization_pending") => Ok(None),
+        Some("slow_down") => Err("slow_down".into()),
+        Some(code) => Err(response.error_description.unwrap_or_else(|| code.into())),
+        None => Err("GitHub did not return an access token.".into()),
     }
 }
 
-async fn logout(State(state): State<AppState>) -> StatusCode {
-    *state.session.lock().await = Session::default();
-    StatusCode::NO_CONTENT
+fn github_get(token: &str, url: &str) -> Result<RequestBuilder, String> {
+    Ok(http()?
+        .get(url)
+        .bearer_auth(token)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28"))
 }
 
-async fn repositories(
-    State(state): State<AppState>,
-) -> Result<Json<Vec<Repo>>, (StatusCode, Json<ApiError>)> {
-    let token = token(&state).await?;
-    let response = gh(&state, &token, format!("{API}/user/repos"))
+fn fetch_user(token: &str) -> Result<User, String> {
+    github_get(token, &format!("{API}/user"))?
+        .send()
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| format!("Could not read your GitHub profile: {e}"))?
+        .json()
+        .map_err(|e| format!("GitHub returned an unreadable profile: {e}"))
+}
+
+fn fetch_repos(token: &str) -> Result<Vec<Repo>, String> {
+    github_get(token, &format!("{API}/user/repos"))?
         .query(&[
             ("per_page", "100"),
             ("sort", "updated"),
             ("affiliation", "owner,collaborator,organization_member"),
         ])
         .send()
-        .await
-        .map_err(|_| {
-            err(
-                StatusCode::BAD_GATEWAY,
-                "Could not load repositories from GitHub.",
-            )
-        })?;
-    if !response.status().is_success() {
-        return Err(err(
-            StatusCode::BAD_GATEWAY,
-            "GitHub could not list repositories for this account.",
-        ));
-    }
-    let repos: Vec<Repo> = response.json().await.map_err(|_| {
-        err(
-            StatusCode::BAD_GATEWAY,
-            "GitHub returned an unreadable repository list.",
-        )
-    })?;
-    Ok(Json(repos))
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| format!("Could not load repositories: {e}"))?
+        .json()
+        .map_err(|e| format!("GitHub returned an unreadable repository list: {e}"))
 }
 
-async fn pages_status(
-    State(state): State<AppState>,
-    Path((owner, repo)): Path<(String, String)>,
-) -> Result<Json<PagesStatus>, (StatusCode, Json<ApiError>)> {
-    let token = token(&state).await?;
-    if owner.is_empty() || repo.is_empty() || owner.contains('/') || repo.contains('/') {
-        return Err(err(StatusCode::BAD_REQUEST, "Invalid repository name."));
-    }
+fn fetch_pages_status(token: &str, full_name: &str) -> Result<PagesStatus, String> {
+    let (owner, repo) = full_name
+        .split_once('/')
+        .ok_or_else(|| "Invalid repository name.".to_owned())?;
     let base = format!("{API}/repos/{owner}/{repo}/pages");
-    let site_response = gh(&state, &token, &base).send().await.map_err(|_| {
-        err(
-            StatusCode::BAD_GATEWAY,
-            "Could not reach the GitHub Pages API.",
-        )
-    })?;
-    if site_response.status() == StatusCode::NOT_FOUND {
-        return Ok(Json(PagesStatus {
-            enabled: false,
-            status: None,
+    let site_response = github_get(token, &base)?
+        .send()
+        .map_err(|e| format!("Could not reach GitHub Pages: {e}"))?;
+    if site_response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(PagesStatus {
+            status: "not_enabled".into(),
             commit: None,
             updated_at: None,
             url: None,
             error: None,
-        }));
+        });
     }
-    if !site_response.status().is_success() {
-        return Err(err(
-            StatusCode::BAD_GATEWAY,
-            "GitHub could not read Pages settings for this repository.",
-        ));
-    }
-    #[derive(Deserialize)]
-    struct Site {
-        html_url: Option<String>,
-    }
-    let site: Site = site_response.json().await.map_err(|_| {
-        err(
-            StatusCode::BAD_GATEWAY,
-            "GitHub returned an unreadable Pages response.",
-        )
-    })?;
-    let response = gh(&state, &token, format!("{base}/builds/latest"))
+    let site: PagesSite = site_response
+        .error_for_status()
+        .map_err(|e| format!("Could not read Pages settings: {e}"))?
+        .json()
+        .map_err(|e| format!("GitHub returned an unreadable Pages response: {e}"))?;
+    let build_response = github_get(token, &format!("{base}/builds/latest"))?
         .send()
-        .await
-        .map_err(|_| {
-            err(
-                StatusCode::BAD_GATEWAY,
-                "Could not load the latest Pages build.",
-            )
-        })?;
-    if response.status() == StatusCode::NOT_FOUND {
-        return Ok(Json(PagesStatus {
-            enabled: true,
-            status: Some("unknown".into()),
+        .map_err(|e| format!("Could not load the latest Pages build: {e}"))?;
+    if build_response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(PagesStatus {
+            status: "unknown".into(),
             commit: None,
             updated_at: None,
             url: site.html_url,
             error: None,
-        }));
+        });
     }
-    if !response.status().is_success() {
-        return Err(err(
-            StatusCode::BAD_GATEWAY,
-            "GitHub could not read the latest Pages build.",
-        ));
-    }
-    let build: PagesBuild = response.json().await.map_err(|_| {
-        err(
-            StatusCode::BAD_GATEWAY,
-            "GitHub returned an unreadable build response.",
-        )
-    })?;
-    Ok(Json(PagesStatus {
-        enabled: true,
-        status: Some(build.status),
+    let build: PagesBuild = build_response
+        .error_for_status()
+        .map_err(|e| format!("Could not read the latest Pages build: {e}"))?
+        .json()
+        .map_err(|e| format!("GitHub returned an unreadable build response: {e}"))?;
+    Ok(PagesStatus {
+        status: build.status,
         commit: build.commit,
         updated_at: build.updated_at,
         url: site.html_url,
         error: build.error.and_then(|e| e.message),
-    }))
+    })
 }
 
-#[tokio::main]
-async fn main() {
-    let client_id = env::var("GITHUB_CLIENT_ID")
-        .expect("Set GITHUB_CLIENT_ID to your GitHub OAuth App client ID");
-    let client = Client::builder()
-        .user_agent("pages-watch/0.1.0")
-        .build()
-        .expect("create HTTP client");
-    let state = AppState {
-        client,
-        client_id,
-        session: Arc::new(Mutex::new(Session::default())),
+fn main() -> eframe::Result {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([300.0, 300.0])
+            .with_min_inner_size([300.0, 300.0])
+            .with_max_inner_size([300.0, 300.0])
+            .with_resizable(false),
+        ..Default::default()
     };
-    let app = Router::new()
-        .route("/", get(index))
-        .route("/api/auth", get(auth_state))
-        .route("/api/login", post(start_login))
-        .route("/api/login/poll", post(poll_login))
-        .route("/api/logout", post(logout))
-        .route("/api/repos", get(repositories))
-        .route("/api/pages/{owner}/{repo}", get(pages_status))
-        .with_state(state);
-    let listener = TcpListener::bind("127.0.0.1:8787")
-        .await
-        .expect("bind localhost:8787");
-    println!("Pages Watch is ready at http://127.0.0.1:8787");
-    axum::serve(listener, app).await.expect("serve app");
+    eframe::run_native(
+        "Pages Watch",
+        options,
+        Box::new(|cc| Ok(Box::new(PagesWatch::new(cc)))),
+    )
 }

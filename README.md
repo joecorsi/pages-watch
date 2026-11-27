@@ -1,22 +1,25 @@
 # Pages Watch
 
-A tiny local Rust app that signs in to GitHub, lets you select a repository, and shows its latest GitHub Pages build state.
+A compact standalone Rust desktop app that connects directly to GitHub and displays the latest GitHub Pages build for a repository you choose. It does not run a local web server.
 
-## GitHub OAuth setup
+## First-time setup
 
-The app uses GitHub's OAuth device flow. Create an OAuth App in GitHub Developer Settings, enable **Device Flow**, and copy its client ID. It does not need a client secret.
+Create a GitHub OAuth App in GitHub Developer Settings and enable **Device Flow**. Copy its client ID; the app asks for this on first launch and remembers it locally. No client secret is needed. GitHub will show a one-time code in the app for you to enter at `github.com/login/device`.
 
-The requested `repo` scope lets GitHub return private repositories and Pages build information. The app only reads repository and Pages status data.
+The app requests the `repo` and `read:user` scopes so it can list your repositories (including private repos) and read Pages build information. It only reads GitHub data. The access token stays in memory until you sign out or close the app.
 
-## Run it
+## Run
 
 ```sh
-export GITHUB_CLIENT_ID="your-client-id"
 cargo run
 ```
 
-Open <http://127.0.0.1:8787>. Sign in, enter the one-time code at GitHub, and choose a repository. The status refreshes every minute; use the circular arrow to refresh immediately.
+The app opens as a fixed 300 × 300 desktop window. Choose a repository, then the status refreshes every minute. `built` means the latest Pages build completed; `queued` and `building` mean it is in progress; `errored` means the build failed.
 
-The server binds only to `127.0.0.1`. The OAuth access token stays in server memory and is cleared when you sign out or stop the app. To make a separate desktop window, open the local URL in your browser and use the browser's install/create-shortcut option.
+## Build a release app
 
-The status comes from GitHub's latest Pages build endpoint. `built` means the latest Pages build completed successfully; `queued` and `building` mean work is in progress; `errored` means the build failed.
+```sh
+cargo build --release
+```
+
+The executable is written to `target/release/pages-watch` (macOS/Linux) or `target/release/pages-watch.exe` (Windows). A native installer bundle can be added for the target platform when needed.
