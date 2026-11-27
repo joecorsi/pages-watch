@@ -13,8 +13,9 @@ mod icons;
 const API: &str = "https://api.github.com";
 const DEVICE_CODE_URL: &str = "https://github.com/login/device/code";
 const TOKEN_URL: &str = "https://github.com/login/oauth/access_token";
-const STATUS_PANEL_HEIGHT: f32 = 104.0;
+const STATUS_PANEL_MIN_HEIGHT: f32 = 104.0;
 const STATUS_PANEL_FRAME_INSET: f32 = 18.0;
+const POLLING_STORAGE_KEY: &str = "pages_watch_polling_enabled";
 
 #[derive(Default, Deserialize, Serialize)]
 struct User {
@@ -98,6 +99,7 @@ enum Message {
 
 struct PagesWatch {
     client_id: String,
+    polling_enabled: bool,
     token: Option<String>,
     login: Option<String>,
     user_code: Option<String>,
@@ -121,9 +123,14 @@ impl PagesWatch {
             .storage
             .and_then(|s| eframe::get_value::<String>(s, eframe::APP_KEY))
             .unwrap_or_default();
+        let polling_enabled = cc
+            .storage
+            .and_then(|s| eframe::get_value::<bool>(s, POLLING_STORAGE_KEY))
+            .unwrap_or(true);
         let (tx, rx) = mpsc::channel();
         Self {
             client_id,
+            polling_enabled,
             token: None,
             login: None,
             user_code: None,
@@ -222,6 +229,14 @@ impl PagesWatch {
         let (Some(token), Some(full_name)) = (self.token.clone(), self.selected.clone()) else {
             return;
         };
+        let cached_commit = self
+            .status
+            .as_ref()
+            .and_then(|status| status.commit.clone());
+        let cached_title = self
+            .status
+            .as_ref()
+            .and_then(|status| status.commit_title.clone());
         let tx = self.tx.clone();
         self.busy = true;
         self.status_refreshing = true;
@@ -230,7 +245,10 @@ impl PagesWatch {
         self.note = "Checking Pages…".into();
         thread::spawn(move || {
             let _ = tx.send(Message::StatusLoaded(fetch_pages_status(
-                &token, &full_name,
+                &token,
+                &full_name,
+                cached_commit,
+                cached_title,
             )));
         });
     }
@@ -300,6 +318,7 @@ impl PagesWatch {
 impl eframe::App for PagesWatch {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, eframe::APP_KEY, &self.client_id);
+        eframe::set_value(storage, POLLING_STORAGE_KEY, &self.polling_enabled);
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -324,12 +343,13 @@ impl eframe::App for PagesWatch {
         visuals.widgets.open.bg_fill = Color32::from_rgb(35, 37, 41);
         visuals.widgets.open.bg_stroke = egui::Stroke::new(1.0_f32, Color32::from_rgb(83, 86, 92));
         ctx.set_visuals(visuals);
-        if self.token.is_some()
+        if self.polling_enabled
+            && self.token.is_some()
             && !self.busy
             && self.selected.is_some()
             && self
                 .last_refresh
-                .is_some_and(|t| t.elapsed() >= Duration::from_secs(60))
+                .is_some_and(|t| t.elapsed() >= Duration::from_secs(5))
         {
             self.load_status();
         }
@@ -518,6 +538,8 @@ impl PagesWatch {
                     {
                         self.load_repos();
                     }
+                    ui.checkbox(&mut self.polling_enabled, "5s poll")
+                        .on_hover_text("Automatically check deployment status every 5 seconds");
                 });
             }
             if let Some(error) = &self.error {
@@ -533,165 +555,157 @@ impl PagesWatch {
 
     fn status_panel(&mut self, ui: &mut egui::Ui) {
         let width = ui.available_width().max(STATUS_PANEL_FRAME_INSET + 1.0);
-        let content_size = Vec2::new(
-            (width - STATUS_PANEL_FRAME_INSET).max(1.0),
-            STATUS_PANEL_HEIGHT - STATUS_PANEL_FRAME_INSET,
-        );
+        let content_width = (width - STATUS_PANEL_FRAME_INSET).max(1.0);
+        let content_min_height = STATUS_PANEL_MIN_HEIGHT - STATUS_PANEL_FRAME_INSET;
         let mut refresh = false;
         let status = self.status.as_ref();
         let status_error = self.status_error.as_deref();
         let refreshing = self.status_refreshing;
-        ui.allocate_ui_with_layout(
-            Vec2::new(width, STATUS_PANEL_HEIGHT),
-            egui::Layout::top_down(egui::Align::Min),
-            |outer| {
-                egui::Frame::new()
-                    .fill(Color32::from_rgb(31, 33, 37))
-                    .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(65, 68, 74)))
-                    .corner_radius(2.0)
-                    .inner_margin(egui::Margin::same(8))
-                    .show(outer, |panel| {
-                        panel.set_min_size(content_size);
-                        panel.set_max_size(content_size);
-                        panel.set_clip_rect(panel.max_rect());
-                        let (status_icon, status_title, status_color) = if refreshing {
-                            (
-                                icons::Icon::Clock,
-                                "Checking Pages…",
-                                Color32::from_rgb(116, 177, 255),
-                            )
-                        } else if status_error.is_some() {
-                            (
-                                icons::Icon::AlertTriangle,
-                                "Refresh failed",
-                                Color32::from_rgb(244, 115, 104),
-                            )
-                        } else if let Some(status) = status {
-                            match status.status.to_lowercase().as_str() {
-                                "built" | "succeed" => (
-                                    icons::Icon::CheckCircle,
-                                    "Deployed",
-                                    Color32::from_rgb(100, 195, 129),
-                                ),
-                                "queued" => (
-                                    icons::Icon::Clock,
-                                    "Build queued",
-                                    Color32::from_rgb(226, 186, 91),
-                                ),
-                                "building" => (
-                                    icons::Icon::Clock,
-                                    "Building site",
-                                    Color32::from_rgb(226, 186, 91),
-                                ),
-                                "errored" | "failure" => (
-                                    icons::Icon::CircleX,
-                                    "Build failed",
-                                    Color32::from_rgb(244, 115, 104),
-                                ),
-                                "not_enabled" => (
-                                    icons::Icon::CircleOff,
-                                    "Pages is off",
-                                    Color32::from_rgb(167, 171, 178),
-                                ),
-                                _ => (
-                                    icons::Icon::CircleHelp,
-                                    "Status unavailable",
-                                    Color32::from_rgb(167, 171, 178),
-                                ),
-                            }
-                        } else {
-                            (
-                                icons::Icon::CircleHelp,
-                                "No Pages build yet",
-                                Color32::from_rgb(167, 171, 178),
-                            )
-                        };
-                        panel.horizontal(|ui| {
-                            if refreshing {
-                                ui.add(egui::Spinner::new().size(14.0).color(status_color));
-                            } else {
-                                icons::show(ui, status_icon, 14.0, status_color);
-                            }
-                            ui.label(
-                                RichText::new(status_title)
-                                    .size(14.0)
-                                    .strong()
-                                    .color(status_color),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    refresh = icons::button(
-                                        ui,
-                                        icons::Icon::RefreshCw,
-                                        "Refresh Pages status",
-                                        "Refresh Pages status",
-                                        !self.busy,
-                                    )
-                                    .clicked();
-                                },
-                            );
-                        });
-                        if let Some(error) = status_error {
-                            panel.label(
-                                RichText::new(abbreviate(error, 48))
-                                    .size(10.0)
-                                    .color(Color32::from_rgb(244, 150, 140)),
-                            );
-                        } else if let Some(status) = status {
-                            let detail = status
-                                .error
-                                .as_deref()
-                                .or_else(|| {
-                                    status
-                                        .commit
-                                        .as_deref()
-                                        .map(|sha| if sha.len() > 7 { &sha[..7] } else { sha })
-                                })
-                                .unwrap_or("Latest Pages build");
-                            panel.label(
-                                RichText::new(detail)
-                                    .size(10.0)
-                                    .color(Color32::from_rgb(167, 171, 178)),
-                            );
-                            if let Some(title) = &status.commit_title {
-                                panel.label(
-                                    RichText::new(format!("Commit: {}", abbreviate(title, 18)))
-                                        .size(10.0)
-                                        .color(Color32::from_rgb(235, 236, 239)),
-                                );
-                            }
-                            if let Some(updated) = &status.updated_at {
-                                panel.label(
-                                    RichText::new(format!("Updated {}", updated))
-                                        .size(9.0)
-                                        .color(Color32::from_rgb(145, 149, 156)),
-                                );
-                            }
-                            if let Some(url) = &status.url {
-                                panel.horizontal(|ui| {
-                                    let opened = ui.link("Open site").clicked();
-                                    icons::show(
-                                        ui,
-                                        icons::Icon::ExternalLink,
-                                        12.0,
-                                        Color32::from_rgb(79, 163, 255),
-                                    );
-                                    if opened {
-                                        let _ = open::that(url);
-                                    }
-                                });
-                            }
-                        } else {
-                            panel.label(
-                                RichText::new("The latest deployment state will appear here.")
-                                    .size(10.0)
-                                    .color(Color32::from_rgb(167, 171, 178)),
-                            );
-                        }
+        egui::Frame::new()
+            .fill(Color32::from_rgb(31, 33, 37))
+            .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(65, 68, 74)))
+            .corner_radius(2.0)
+            .inner_margin(egui::Margin::same(8))
+            .show(ui, |panel| {
+                panel.set_min_width(content_width);
+                panel.set_max_width(content_width);
+                panel.set_min_height(content_min_height);
+                let (status_icon, status_title, status_color) = if refreshing {
+                    (
+                        icons::Icon::Clock,
+                        "Checking Pages…",
+                        Color32::from_rgb(116, 177, 255),
+                    )
+                } else if status_error.is_some() {
+                    (
+                        icons::Icon::AlertTriangle,
+                        "Refresh failed",
+                        Color32::from_rgb(244, 115, 104),
+                    )
+                } else if let Some(status) = status {
+                    match status.status.to_lowercase().as_str() {
+                        "built" | "succeed" => (
+                            icons::Icon::CheckCircle,
+                            "Deployed",
+                            Color32::from_rgb(100, 195, 129),
+                        ),
+                        "queued" => (
+                            icons::Icon::Clock,
+                            "Build queued",
+                            Color32::from_rgb(226, 186, 91),
+                        ),
+                        "building" => (
+                            icons::Icon::Clock,
+                            "Building site",
+                            Color32::from_rgb(226, 186, 91),
+                        ),
+                        "errored" | "failure" => (
+                            icons::Icon::CircleX,
+                            "Build failed",
+                            Color32::from_rgb(244, 115, 104),
+                        ),
+                        "not_enabled" => (
+                            icons::Icon::CircleOff,
+                            "Pages is off",
+                            Color32::from_rgb(167, 171, 178),
+                        ),
+                        _ => (
+                            icons::Icon::CircleHelp,
+                            "Status unavailable",
+                            Color32::from_rgb(167, 171, 178),
+                        ),
+                    }
+                } else {
+                    (
+                        icons::Icon::CircleHelp,
+                        "No Pages build yet",
+                        Color32::from_rgb(167, 171, 178),
+                    )
+                };
+                panel.horizontal(|ui| {
+                    if refreshing {
+                        ui.add(egui::Spinner::new().size(14.0).color(status_color));
+                    } else {
+                        icons::show(ui, status_icon, 14.0, status_color);
+                    }
+                    ui.label(
+                        RichText::new(status_title)
+                            .size(14.0)
+                            .strong()
+                            .color(status_color),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        refresh = icons::button(
+                            ui,
+                            icons::Icon::RefreshCw,
+                            "Refresh Pages status",
+                            "Refresh Pages status",
+                            !self.busy,
+                        )
+                        .clicked();
                     });
-            },
-        );
+                });
+                if let Some(error) = status_error {
+                    panel.label(
+                        RichText::new(abbreviate(error, 48))
+                            .size(10.0)
+                            .color(Color32::from_rgb(244, 150, 140)),
+                    );
+                } else if let Some(status) = status {
+                    let detail = status
+                        .error
+                        .as_deref()
+                        .or_else(|| {
+                            status
+                                .commit
+                                .as_deref()
+                                .map(|sha| if sha.len() > 7 { &sha[..7] } else { sha })
+                        })
+                        .unwrap_or("Latest Pages build");
+                    panel.label(
+                        RichText::new(detail)
+                            .size(10.0)
+                            .color(Color32::from_rgb(167, 171, 178)),
+                    );
+                    if let Some(title) = &status.commit_title {
+                        panel.add(
+                            egui::Label::new(
+                                RichText::new(format!("Commit: {title}"))
+                                    .size(10.0)
+                                    .color(Color32::from_rgb(235, 236, 239)),
+                            )
+                            .wrap(),
+                        );
+                    }
+                    if let Some(updated) = &status.updated_at {
+                        panel.label(
+                            RichText::new(format!("Updated {}", updated))
+                                .size(9.0)
+                                .color(Color32::from_rgb(145, 149, 156)),
+                        );
+                    }
+                    if let Some(url) = &status.url {
+                        panel.horizontal(|ui| {
+                            let opened = ui.link("Open site").clicked();
+                            icons::show(
+                                ui,
+                                icons::Icon::ExternalLink,
+                                12.0,
+                                Color32::from_rgb(79, 163, 255),
+                            );
+                            if opened {
+                                let _ = open::that(url);
+                            }
+                        });
+                    }
+                } else {
+                    panel.label(
+                        RichText::new("The latest deployment state will appear here.")
+                            .size(10.0)
+                            .color(Color32::from_rgb(167, 171, 178)),
+                    );
+                }
+            });
         if refresh {
             self.load_status();
         }
@@ -785,7 +799,12 @@ fn fetch_repos(token: &str) -> Result<Vec<Repo>, String> {
         .map_err(|e| format!("GitHub returned an unreadable repository list: {e}"))
 }
 
-fn fetch_pages_status(token: &str, full_name: &str) -> Result<PagesStatus, String> {
+fn fetch_pages_status(
+    token: &str,
+    full_name: &str,
+    cached_commit: Option<String>,
+    cached_title: Option<String>,
+) -> Result<PagesStatus, String> {
     let (owner, repo) = full_name
         .split_once('/')
         .ok_or_else(|| "Invalid repository name.".to_owned())?;
@@ -826,10 +845,15 @@ fn fetch_pages_status(token: &str, full_name: &str) -> Result<PagesStatus, Strin
         .map_err(|e| format!("Could not read the latest Pages build: {e}"))?
         .json()
         .map_err(|e| format!("GitHub returned an unreadable build response: {e}"))?;
-    let commit_title = build
-        .commit
-        .as_deref()
-        .and_then(|sha| fetch_commit_title(token, owner, repo, sha).ok().flatten());
+    let commit_title = build.commit.as_deref().and_then(|sha| {
+        if cached_commit.as_deref() == Some(sha) {
+            cached_title
+                .clone()
+                .or_else(|| fetch_commit_title(token, owner, repo, sha).ok().flatten())
+        } else {
+            fetch_commit_title(token, owner, repo, sha).ok().flatten()
+        }
+    });
     Ok(PagesStatus {
         status: build.status,
         commit: build.commit,
@@ -881,13 +905,22 @@ fn abbreviate(text: &str, max_chars: usize) -> String {
 }
 
 fn main() -> eframe::Result {
+    let icon = image::load_from_memory(include_bytes!("../assets/pages-watch-icon.png"))
+        .expect("embedded Pages Watch icon is a valid PNG")
+        .into_rgba8();
+    let (icon_width, icon_height) = icon.dimensions();
     let options = eframe::NativeOptions {
         // Save the user's resized window and restore it on the next launch.
         persist_window: true,
         viewport: egui::ViewportBuilder::default()
             // Egui sizes are logical points; this is the default content size.
             .with_inner_size([200.0, 272.0])
-            .with_resizable(true),
+            .with_resizable(true)
+            .with_icon(egui::IconData {
+                rgba: icon.into_raw(),
+                width: icon_width,
+                height: icon_height,
+            }),
         ..Default::default()
     };
     eframe::run_native(
