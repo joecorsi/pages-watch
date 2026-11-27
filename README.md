@@ -1,5 +1,9 @@
 # Pages Watch
 
+## Build the macOS app
+
+Run `./scripts/build-macos-app.sh` to build `Pages Watch.app` in the repository root.
+
 A compact standalone Rust desktop app that connects directly to GitHub and displays the latest GitHub Pages build for a repository you choose. It does not run a local web server.
 
 ## First-time setup
@@ -14,7 +18,7 @@ The app requests the `repo` and `read:user` scopes so it can list your repositor
 cargo run
 ```
 
-The app opens as a fixed 300 × 300 desktop window. Choose a repository, then the status refreshes every minute. `built` means the latest Pages build completed; `queued` and `building` mean it is in progress; `errored` means the build failed.
+The app opens as a fixed 200 × 300 desktop window. Choose a repository, then the status refreshes every minute. `built` means the latest Pages build completed; `queued` and `building` mean it is in progress; `errored` means the build failed.
 
 ## Build a release app
 
